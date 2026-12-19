@@ -19,6 +19,17 @@ const ENGINE_DOWNLOAD_URL: &str =
     "https://codeload.github.com/javaht/claude-desktop-zh-cn/zip/refs/heads/main";
 pub(crate) const ENGINE_DIR: &str = "patch-engine";
 const WINDOWS_PATCH_IO_FUNCTIONS: &str = include_str!("windows_patch_io.ps1");
+// The engine keeps the desktop pack named zh-CN but uses the shell's runtime locale
+// for the frontend. Only fall back to the legacy name when the new entry is absent.
+const FRONTEND_CATALOGS: [&str; 2] = ["zh-Hans.json", "zh-CN.json"];
+// Additional loose files written by Install-LanguageFiles but omitted by
+// upstream Remove-LanguageFiles. Packed installs restore the entire ASAR instead.
+const LOOSE_HANS_FILES: [&str; 4] = [
+    "ion-dist/i18n/zh-Hans.json",
+    "ion-dist/i18n/statsig/zh-Hans.json",
+    "ion-dist/i18n/dynamic/zh-Hans.json",
+    "ion-dist/i18n/frame-shell/zh-Hans.json",
+];
 
 // Reused from claude-desktop-zh: retain its bundle batching and effort-label adaptation.
 const FAST_HARDCODED_FRONTEND_PATCH_FUNCTION: &str = r#"
@@ -301,11 +312,19 @@ fn has_simplified_chinese(resources: &Path) -> Result<bool, String> {
         read_asar_chinese_catalog(&archive)
             .map_err(|error| format!("校验 ion-dist.asar 内简体中文资源失败：{error}"))?
     } else {
-        match fs::read(resources.join("ion-dist/i18n/zh-CN.json")) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("读取简体中文资源失败：{error}")),
+        let i18n = resources.join("ion-dist/i18n");
+        let mut catalog = None;
+        for name in FRONTEND_CATALOGS {
+            match fs::read(i18n.join(name)) {
+                Ok(bytes) => {
+                    catalog = Some(bytes);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("读取简体中文资源失败：{error}")),
+            }
         }
+        catalog
     };
     let Some(catalog) = catalog else {
         return Ok(false);
@@ -345,7 +364,8 @@ fn read_asar_chinese_catalog(archive: &Path) -> Result<Option<Vec<u8>>, String> 
     if !header["files"].is_object() {
         return Err("ASAR 缺少文件索引。".into());
     }
-    let Some(entry) = header.pointer("/files/i18n/files/zh-CN.json") else {
+    let files = &header["files"]["i18n"]["files"];
+    let Some(entry) = FRONTEND_CATALOGS.iter().find_map(|name| files.get(*name)) else {
         return Ok(None);
     };
     if entry.get("link").is_some()
@@ -385,8 +405,18 @@ fn read_asar_chinese_catalog(archive: &Path) -> Result<Option<Vec<u8>>, String> 
     Ok(Some(catalog))
 }
 
+fn loose_hans_asset(resources: &Path) -> Option<PathBuf> {
+    if resources.join("ion-dist.asar").exists() {
+        return None;
+    }
+    LOOSE_HANS_FILES
+        .iter()
+        .map(|path| resources.join(path))
+        .find(|path| path.exists())
+}
+
 fn has_localization_assets(resources: &Path) -> bool {
-    if resources.join(".zh-cn-backups").exists() {
+    if resources.join(".zh-cn-backups").exists() || loose_hans_asset(resources).is_some() {
         return true;
     }
     ["zh-CN", "zh-TW", "zh-HK"].iter().any(|language| {
@@ -811,26 +841,18 @@ fn verify_restored(manifest: &BackupManifest, package: &ClaudePackage) -> Result
             return Err(format!("恢复后文件校验失败：{}", file.relative_path));
         }
     }
-    for language_file in [
-        package
-            .resources()
-            .join("ion-dist")
-            .join("i18n")
-            .join("zh-CN.json"),
-        package.resources().join("zh-CN.json"),
-        package
-            .resources()
-            .join("ion-dist")
-            .join("i18n")
-            .join("statsig")
-            .join("zh-CN.json"),
-    ] {
-        if language_file.exists() {
-            return Err(format!(
-                "恢复后仍存在简体中文资源：{}",
-                language_file.display()
-            ));
-        }
+    let resources = package.resources();
+    let remaining = [
+        "ion-dist/i18n/zh-CN.json",
+        "zh-CN.json",
+        "ion-dist/i18n/statsig/zh-CN.json",
+    ]
+    .iter()
+    .map(|path| resources.join(path))
+    .find(|path| path.exists())
+    .or_else(|| loose_hans_asset(&resources));
+    if let Some(path) = remaining {
+        return Err(format!("恢复后仍存在简体中文资源：{}", path.display()));
     }
     Ok(())
 }
@@ -1032,12 +1054,24 @@ fn adapt_engine(engine: &Engine, package: &ClaudePackage) -> Result<PathBuf, Str
     } else {
         ""
     };
+    let hans_files = LOOSE_HANS_FILES.map(ps_quote).join(", ");
     let uninstall = format!(
         r#"function Uninstall-WindowsLanguagePack {{
         $paths=Get-ClaudeResourcesPath; $resourcesPath=$paths['Resources']
         Stop-ClaudeProcesses
         {uninstall_write_check}
         Restore-LatestBackup $resourcesPath
+        # The desktop pack identifies a localized loose installation. Never clean
+        # an unrelated workspace alongside an ASAR or an already restored app.
+        if ((Test-Path -LiteralPath (Join-Path $resourcesPath 'zh-CN.json') -PathType Leaf) -and
+            -not (Test-Path -LiteralPath (Join-Path $resourcesPath 'ion-dist.asar'))) {{
+            foreach ($relative in @({hans_files})) {{
+                $file = Join-Path $resourcesPath $relative
+                if (Test-Path -LiteralPath $file -PathType Leaf) {{
+                    Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+                }}
+            }}
+        }}
         Remove-LanguageFiles $resourcesPath
         # Restored bundles already contain the original language lists; do not rewrite them.
         Set-ClaudeLocale 'en-US'
@@ -1228,6 +1262,7 @@ mod tests {
             "rollback_failure",
             "preflight",
             "success",
+            "packed_hans",
         ] {
             let root = data.join(case);
             let package = ClaudePackage {
@@ -1311,6 +1346,16 @@ mod tests {
                         make_backup();
                     }
                     fs::write(package.exe(), b"partial patch").unwrap();
+                    if case == "packed_hans" {
+                        let catalog = r#"{"hello":"你好"}"#.as_bytes();
+                        fs::write(package.resources().join("zh-CN.json"), catalog).unwrap();
+                        write_locale_asar(
+                            &package.resources().join("ion-dist.asar"),
+                            "zh-Hans.json",
+                            catalog,
+                        );
+                        return Ok(String::new());
+                    }
                     if case == "success" {
                         let locale = package.resources().join("ion-dist/i18n/zh-CN.json");
                         fs::create_dir_all(locale.parent().unwrap()).unwrap();
@@ -1323,13 +1368,12 @@ mod tests {
                     Err("fixture patch failure".into())
                 },
             );
-            if case == "success" {
-                assert!(result.is_ok());
+            if matches!(case, "success" | "packed_hans") {
+                assert!(result.is_ok(), "{case}: {:?}", result.err());
+                assert_eq!(actions, ["uninstall", "install"]);
                 assert!(!pending_path().unwrap().exists());
-                assert_eq!(
-                    read_manifest().unwrap().unwrap().applied_mode.as_deref(),
-                    Some("safe")
-                );
+                let state = state_with_records(&package, read_manifest().unwrap(), None);
+                assert_eq!(state.applied_mode.as_deref(), Some("safe"));
             } else {
                 let error = result.err().expect("fixture must fail");
                 if case == "preflight" {
@@ -1391,6 +1435,34 @@ mod tests {
         let detected = has_simplified_chinese(&root).unwrap();
         fs::remove_dir_all(&root).unwrap();
         assert!(detected, "脚本退出成功，但未找到简体中文资源。");
+    }
+
+    #[test]
+    fn runtime_catalog_takes_precedence_and_must_pass_validation() {
+        let root = env::temp_dir().join(format!("claude-hans-{}", std::process::id()));
+        let i18n = root.join("ion-dist/i18n");
+        fs::create_dir_all(&i18n).unwrap();
+        let catalog = r#"{"hello":"你好"}"#.as_bytes();
+        fs::write(i18n.join("zh-Hans.json"), catalog).unwrap();
+        assert!(has_simplified_chinese(&root).unwrap());
+        fs::write(i18n.join("zh-CN.json"), catalog).unwrap();
+        fs::write(i18n.join("zh-Hans.json"), b"{}").unwrap();
+        assert!(has_simplified_chinese(&root).unwrap_err().contains("为空"));
+
+        let archive = root.join("ion-dist.asar");
+        write_locale_asar(&archive, "zh-Hant.json", catalog);
+        assert!(!has_simplified_chinese(&root).unwrap());
+        let header = serde_json::json!({"files": {"i18n": {"files": {
+            "zh-CN.json": {"size": catalog.len(), "offset": "3"},
+            "zh-Hans.json": {"size": catalog.len(), "offset": "3", "integrity": {
+                "algorithm": "SHA256", "hash": "bad"
+            }}
+        }}}});
+        write_test_asar(&archive, &header, catalog);
+        assert!(has_simplified_chinese(&root)
+            .unwrap_err()
+            .contains("SHA256"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1911,13 +1983,20 @@ $block=[scriptblock]::Create(($statements[$start..($start+3)] | ForEach-Object {
         if source.contains("function Assert-WriteAccess {") {
             // Run only the adapted restore entry point with isolated dependencies.
             // A failed probe must stop before any backup file can be copied.
+            let resources = root.join("isolated");
+            for path in LOOSE_HANS_FILES {
+                let file = resources.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"fixture").unwrap();
+            }
+            assert!(has_localization_assets(&resources));
             let restore_check = format!(
                 r#"$ErrorActionPreference='Stop'
 $tokens=$null; $errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile({path}, [ref]$tokens, [ref]$errors)
 $entry=$ast.Find({{param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Uninstall-WindowsLanguagePack'}}, $true)
 . ([scriptblock]::Create($entry.Extent.Text))
-function Get-ClaudeResourcesPath {{ return @{{Resources='isolated'}} }}
+function Get-ClaudeResourcesPath {{ return @{{Resources={resources}}} }}
 function Stop-ClaudeProcesses {{ }}
 function Assert-WriteAccess {{ if (-not $script:writable) {{ throw 'probe denied' }} }}
 function Restore-LatestBackup {{ $script:restored=$true }}
@@ -1930,9 +2009,23 @@ $script:writable=$true
 Uninstall-WindowsLanguagePack
 if (-not $script:restored) {{ throw 'Writable restore must proceed' }}
 "#,
-                path = ps_path(&adapted)
+                path = ps_path(&adapted),
+                resources = ps_path(&resources),
             );
+            let archive = resources.join("ion-dist.asar");
+            let desktop = resources.join("zh-CN.json");
+            fs::write(&desktop, b"desktop").unwrap();
+            fs::write(&archive, b"packed").unwrap();
             util::powershell(&restore_check).unwrap();
+            assert!(LOOSE_HANS_FILES.iter().all(|p| resources.join(p).is_file()));
+            fs::remove_file(archive).unwrap();
+            util::powershell(&restore_check).unwrap();
+            fs::remove_file(desktop).unwrap();
+            assert!(!has_localization_assets(&resources));
+            let unrelated = resources.join("ion-dist/i18n/zh-Hans.json");
+            fs::write(&unrelated, b"unrelated").unwrap();
+            util::powershell(&restore_check).unwrap();
+            assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
         }
         if !source.contains("Disable-FridaResidentForDiskInstall") {
             let legacy =
