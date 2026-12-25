@@ -193,14 +193,30 @@ pub fn run_script(script: &Path) -> Result<String, String> {
 }
 
 pub fn run_elevated_script(script: &Path, work_dir: &Path) -> Result<String, String> {
-    run_elevated_script_with_logs(script, work_dir, |_| {})
+    let (completion, live_log) = launch_elevated(script, work_dir)?;
+    wait_for_helper(&completion, &live_log, |_| {})
 }
 
 pub fn run_elevated_script_with_logs(
     script: &Path,
     work_dir: &Path,
-    mut on_log: impl FnMut(&str),
+    on_log: impl FnMut(&str),
 ) -> Result<String, String> {
+    // Launch failures never reach the log, so only the helper's own result is shortened.
+    let (completion, live_log) = launch_elevated(script, work_dir)?;
+    wait_for_helper(&completion, &live_log, on_log).map_err(|error| without_streamed_log(&error))
+}
+
+/// The caller already received the whole log, so repeating it in the error would
+/// make one run look like several.
+fn without_streamed_log(error: &str) -> String {
+    match error.split_once('\n') {
+        Some((summary, _)) => format!("{}，详细原因见执行日志", summary.trim_end()),
+        None => error.into(),
+    }
+}
+
+fn launch_elevated(script: &Path, work_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let completion = work_dir.join("helper-result.json");
     let live_log = work_dir.join("helper-live.log");
     if completion.exists() {
@@ -220,18 +236,29 @@ pub fn run_elevated_script_with_logs(
         ps_path(&exe), ps_quote(args), ps_path(work_dir)
     );
     powershell(&launch).map_err(|error| format!("管理员操作未启动（可能取消了 UAC）：{error}"))?;
+    Ok((completion, live_log))
+}
+
+fn wait_for_helper(
+    completion: &Path,
+    live_log: &Path,
+    mut on_log: impl FnMut(&str),
+) -> Result<String, String> {
     let start = Instant::now();
     let mut last_log_bytes = 0usize;
     while start.elapsed() < Duration::from_secs(20 * 60) {
-        if let Ok(bytes) = fs::read(&live_log) {
+        // Check first: the log is complete once the result exists, so the read below
+        // cannot miss lines written between the two.
+        let completed = completion.exists();
+        if let Ok(bytes) = fs::read(live_log) {
             if bytes.len() > last_log_bytes {
                 let chunk = String::from_utf8_lossy(&bytes[last_log_bytes..]);
                 on_log(&chunk);
                 last_log_bytes = bytes.len();
             }
         }
-        if completion.exists() {
-            let raw = fs::read_to_string(&completion).map_err(|error| error.to_string())?;
+        if completed {
+            let raw = fs::read_to_string(completion).map_err(|error| error.to_string())?;
             let result: HelperResult = serde_json::from_str(&raw)
                 .map_err(|error| format!("管理员操作结果无效：{error}"))?;
             return if result.ok {
@@ -334,6 +361,33 @@ mod tests {
             assert_eq!(portable_install(&root), expected, "{content}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn streamed_failure_logs_are_reported_once() {
+        let root = env::temp_dir().join(format!("claude-helper-log-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let completion = root.join("helper-result.json");
+        let live_log = root.join("helper-live.log");
+        let log = "[2/7] 查找 Claude Desktop\r\n[错误] 未找到可用的前端资源\r\n";
+        let result = HelperResult {
+            ok: false,
+            log: format!("管理员脚本退出码 Some(1)\n{log}"),
+        };
+        fs::write(&live_log, log).unwrap();
+        fs::write(&completion, serde_json::to_vec(&result).unwrap()).unwrap();
+        let mut streamed = String::new();
+        let error =
+            wait_for_helper(&completion, &live_log, |chunk| streamed.push_str(chunk)).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(streamed, log);
+        // Callers without a live log still need the full output.
+        assert_eq!(error, result.log);
+        assert_eq!(
+            without_streamed_log(&error),
+            "管理员脚本退出码 Some(1)，详细原因见执行日志"
+        );
+        assert_eq!(without_streamed_log("等待超时"), "等待超时");
     }
 
     #[test]

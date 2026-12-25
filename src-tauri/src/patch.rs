@@ -717,7 +717,8 @@ fn apply_transaction(
         Err(error) => {
             operation.log(format!("汉化失败：{error}"));
             // The elevated wrapper records the transaction immediately before engine writes.
-            // UAC / preflight failures have no transaction to roll back.
+            // UAC / preflight failures, and engine failures proven to have left every app
+            // file untouched, have no transaction to roll back.
             if read_pending()?.is_none() {
                 return Err(error);
             }
@@ -1106,6 +1107,20 @@ function Restore-AssistantCoworkService {
 }
 "#;
 
+// The engine can fail before it creates a backup, e.g. on an unsupported frontend layout.
+// A missing backup alone proves nothing, so compare every app path and its content instead.
+const APP_SNAPSHOT_FUNCTION: &str = r#"
+function Get-AssistantAppSnapshot {
+    param([string]$Root)
+    $entries=foreach ($item in @(Get-ChildItem -LiteralPath $Root -Recurse -Force -ErrorAction Stop)) {
+        if ($item.PSIsContainer) { $item.FullName; continue }
+        $hash=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+        "$($item.FullName)|$($item.Length)|$hash"
+    }
+    return (@($entries | Sort-Object) -join "`n")
+}
+"#;
+
 fn run_engine(
     engine: &Engine,
     script: &Path,
@@ -1152,12 +1167,15 @@ fn engine_wrapper(
     if caller_sid.is_empty() {
         return Err("无法确认原调用用户 SID。".into());
     }
-    let record_pending = if let Some((pending, path)) = pending {
+    let (record_pending, clear_unchanged) = if let Some((pending, path)) = pending {
         // Use the original user's absolute path even when UAC uses another account.
         // CreateNew refuses to overwrite another unfinished transaction.
-        format!(
+        let record = format!(
             r#"
+            {APP_SNAPSHOT_FUNCTION}
+            try {{ $before=Get-AssistantAppSnapshot $app }} catch {{ Write-Output "无法记录汉化前的文件状态：$_" }}
             $record=[System.IO.File]::Open({path}, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $recorded=$true
             try {{
                 $bytes=[System.Text.Encoding]::UTF8.GetBytes({json})
                 $record.Write($bytes, 0, $bytes.Length)
@@ -1165,9 +1183,25 @@ fn engine_wrapper(
         "#,
             path = ps_path(path),
             json = ps_quote(serde_json::to_string(pending).map_err(|e| e.to_string())?)
-        )
+        );
+        // Only drop the record this run created, and only with proof that nothing changed.
+        // Any difference or unreadable file keeps it for rollback or manual review.
+        let clear = format!(
+            r#"
+            if ($recorded -and $before) {{
+                try {{
+                    if ((Get-AssistantAppSnapshot $app) -ceq $before) {{
+                        Remove-Item -LiteralPath {path} -Force -ErrorAction Stop
+                        Write-Output '已校验 Claude 程序文件未被修改，无需回滚。'
+                    }}
+                }} catch {{ Write-Output "无法确认 Claude 程序文件是否被修改：$_" }}
+            }}
+        "#,
+            path = ps_path(path),
+        );
+        (record, clear)
     } else {
-        String::new()
+        (String::new(), String::new())
     };
     let expected_root = package.root();
     let script_content = format!(
@@ -1184,12 +1218,15 @@ fn engine_wrapper(
         if ($LASTEXITCODE -ne 0) {{ throw '设置 Claude app 写权限失败。' }}
         $service=Get-CimInstance Win32_Service -Filter "Name='CoworkVMService'" -ErrorAction Stop
         $restoreCowork=($service -and $service.State -eq 'Running' -and $service.PathName.Trim().Trim('"') -eq {service_path})
-        $failure=$null
+        $failure=$null; $before=$null; $recorded=$false
         try {{
             {record_pending}
             & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {script} {action} 'zh-CN' {mode_argument} -OriginalUserSid $sid -OriginalUserProfile {profile} -OriginalAppData {roaming} -OriginalLocalAppData {local}
             if ($LASTEXITCODE -ne 0) {{ throw "汉化脚本退出码 $LASTEXITCODE" }}
-        }} catch {{ $failure=$_ }} finally {{
+        }} catch {{
+            $failure=$_
+            {clear_unchanged}
+        }} finally {{
             if ($restoreCowork) {{
                 try {{
                     {restore_service}
@@ -1599,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_record_starts_only_after_preflight_and_survives_engine_failure() {
+    fn pending_record_requires_preflight_and_survives_unless_app_is_unchanged() {
         let root = env::temp_dir().join(format!("issue-2-regression-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let package = ClaudePackage {
@@ -1615,8 +1652,7 @@ mod tests {
             install_location: package.install_location.clone(),
             engine_sha256: "fixture".into(),
         };
-        fs::create_dir_all(package.exe().parent().unwrap()).unwrap();
-        fs::write(package.exe(), "fixture").unwrap();
+        let resources = package.resources();
         fs::write(root.join("unused.ps1"), "param([string]$PatchMode)").unwrap();
         let record = root.join("pending.json");
         let wrapper = engine_wrapper(
@@ -1630,22 +1666,52 @@ mod tests {
             ("identity", "提权后无法确认", false),
             ("takeown", "获取 Claude app 写权限失败", false),
             ("icacls", "设置 Claude app 写权限失败", false),
-            ("engine", "fixture engine failed", true),
+            // Issue #15: the engine stopped before touching any file.
+            ("unchanged", "fixture engine failed", false),
+            // Every possible change must keep the record, with or without a backup.
+            ("added", "fixture engine failed", true),
+            ("removed", "fixture engine failed", true),
+            ("empty_backup", "fixture engine failed", true),
+            ("unreadable_before", "无法记录汉化前的文件状态", true),
+            ("modified", "fixture engine failed", true),
         ] {
+            let _ = fs::remove_file(&record);
+            let _ = fs::remove_dir_all(package.root());
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(package.exe(), "fixture").unwrap();
+            fs::write(resources.join("app.asar"), "original").unwrap();
             // Run the real wrapper with only OS mutations and the engine replaced.
             // It never touches an installed package or invokes UAC.
             let mocks = format!(
                 r#"
                 $stage={stage}
+                $lock=$null
+                if ($stage -eq 'unreadable_before') {{
+                    $lock=[IO.File]::Open((Join-Path {resources} 'app.asar'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                }}
                 function Get-AppxPackage {{ if ($stage -ne 'identity') {{ [pscustomobject]@{{ PackageFullName='fixture'; InstallLocation={location} }} }} }}
                 function takeown.exe {{ $global:LASTEXITCODE=[int]($stage -eq 'takeown') }}
                 function icacls.exe {{ $global:LASTEXITCODE=[int]($stage -eq 'icacls') }}
                 function Get-CimInstance {{ }}
                 function powershell.exe {{
+                    if ($lock) {{ $lock.Dispose(); $lock=$null }}
                     if (-not (Test-Path -LiteralPath {record})) {{ throw 'missing transaction record before engine writes' }}
+                    $asar=Join-Path {resources} 'app.asar'
+                    switch ($stage) {{
+                        'added' {{ [IO.File]::WriteAllText((Join-Path {resources} 'zh-CN.json'), '{{}}') }}
+                        'removed' {{ Remove-Item -LiteralPath $asar }}
+                        'empty_backup' {{ New-Item -ItemType Directory -Path (Join-Path {resources} '.zh-cn-backups') | Out-Null }}
+                        'modified' {{
+                            # Same size and timestamp: only the content reveals the change.
+                            $time=[IO.File]::GetLastWriteTimeUtc($asar)
+                            [IO.File]::WriteAllText($asar, 'modified')
+                            [IO.File]::SetLastWriteTimeUtc($asar, $time)
+                        }}
+                    }}
                     throw 'fixture engine failed'
                 }}
             "#,
+                resources = ps_path(&resources),
                 stage = ps_quote(stage),
                 location = ps_quote(&package.install_location),
                 record = ps_path(&record)
@@ -1659,7 +1725,7 @@ mod tests {
         let saved: PendingPatch = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
         assert_eq!(saved.install_location, package.install_location);
         assert_eq!(saved.engine_sha256, pending.engine_sha256);
-        // An existing recovery record must never be overwritten.
+        // An existing recovery record must never be overwritten or cleared.
         fs::write(&record, "previous transaction").unwrap();
         assert!(util::run_script(&root.join("wrapper.ps1")).is_err());
         assert_eq!(fs::read_to_string(&record).unwrap(), "previous transaction");
